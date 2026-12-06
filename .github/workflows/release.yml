@@ -1,0 +1,50 @@
+# Builds the Windows installer and attaches it to a GitHub release.
+# To publish version 1.2.0:  git tag v1.2.0  then  git push origin v1.2.0
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Tests
+        run: |
+          python -m pip install -r requirements.txt
+          python -m unittest discover -s tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+
+      - name: Build app and installer
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          .\build.ps1 -Version $version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not (Test-Path "dist\TVConverter-Setup-$version.exe")) { Write-Error "installer missing"; exit 1 }
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/TVConverter-Setup-*.exe
+          body: |
+            **Download the `TVConverter-Setup-….exe` file below and run it.** Step-by-step help: [user guide](https://github.com/${{ github.repository }}/blob/main/docs/USER_GUIDE.md).
+
+            Windows may say "Windows protected your PC" because the installer isn't signed. Click **More info**, then **Run anyway**.
+
+            Includes FFmpeg 7.1.1 (GPL v3), built by gyan.dev. Source: https://github.com/GyanD/codexffmpeg/releases/tag/7.1.1 and https://ffmpeg.org/download.html

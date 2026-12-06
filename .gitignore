@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# PyInstaller / Inno Setup output
+build/
+dist/
+
+# FFmpeg binaries are copied here by build.ps1; they are not part of the source
+bin/
+
+# Converter output and test clips
+*.tv.mkv
+*.tv.mp4
+*.test.mkv
+*.test.mp4
+*.part
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
