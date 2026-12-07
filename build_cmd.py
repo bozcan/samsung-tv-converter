@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from functools import lru_cache
 from pathlib import Path
 
@@ -21,10 +22,14 @@ def detect_encoder() -> str:
         ff = tools.ffmpeg()
     except FileNotFoundError:
         return "libx265"
-    for enc in HW_ENCODERS:
+    encoders = ["hevc_videotoolbox"] if sys.platform == "darwin" else HW_ENCODERS
+    for enc in encoders:
         cmd = [ff, "-hide_banner", "-v", "error", "-f", "lavfi", "-i",
                "color=c=black:s=640x360:d=0.2", "-pix_fmt", "p010le",
-               "-c:v", enc, "-f", "null", "-"]
+               "-c:v", enc]
+        if enc == "hevc_videotoolbox":
+            cmd += ["-profile:v", "main10", "-allow_sw", "0"]
+        cmd += ["-f", "null", "-"]
         try:
             r = subprocess.run(cmd, capture_output=True, timeout=20,
                                creationflags=tools.CREATE_NO_WINDOW)
@@ -111,6 +116,8 @@ def _video_args(vp: VideoPlan, encoder: str, cuda: bool = False) -> list[str]:
             args += ["-preset", "medium", "-profile:v", "main10"]
         elif encoder == "hevc_amf":
             args += ["-quality", "quality", "-rc", "vbr_peak", "-profile:v", "main10"]
+        elif encoder == "hevc_videotoolbox":
+            args += ["-profile:v", "main10", "-allow_sw", "0", "-tag:v", "hvc1"]
     if vp.hdr or vp.apply_dv5:
         args += ["-color_primaries", "bt2020", "-color_trc",
                  vp.stream.color_transfer if vp.stream.color_transfer == "arib-std-b67" else "smpte2084",

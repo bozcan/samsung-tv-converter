@@ -1,0 +1,118 @@
+name: macOS release candidate
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-tests:
+    uses: ./.github/workflows/tests.yml
+
+  macos:
+    if: startsWith(github.ref, 'refs/tags/mac-v')
+    needs: windows-tests
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: ARM64
+          - arch: x86_64
+            runner: X64
+    runs-on: [self-hosted, macOS, "${{ matrix.runner }}", tvconverter-release]
+    environment: macos-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12.16"
+      - name: Install pinned packaging dependencies
+        run: python -m pip install --no-deps -r scripts/macos/python.lock
+      - name: Run unit tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest discover -s tests -v
+      - name: Build, verify, sign, and notarize
+        env:
+          SIGNING_CERT: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          SIGNING_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          TVCONVERTER_CODESIGN_IDENTITY: ${{ vars.DEVELOPER_ID_IDENTITY }}
+          NOTARY_API_KEY: ${{ secrets.NOTARY_API_KEY_BASE64 }}
+          NOTARY_KEY_ID: ${{ vars.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ vars.NOTARY_ISSUER_ID }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${TVCONVERTER_CODESIGN_IDENTITY:?Developer ID identity required}"
+          : "${NOTARY_KEY_ID:?App Store Connect key ID required}"
+          : "${NOTARY_ISSUER_ID:?App Store Connect issuer ID required}"
+          export TVCONVERTER_VERSION="${RELEASE_TAG#mac-v}"
+          umask 077
+          credentials="$(mktemp -d)"
+          keychain="$credentials/release.keychain-db"
+          originals=()
+          while IFS= read -r line; do
+            path="${line#*\"}"
+            originals+=("${path%\"*}")
+          done < <(security list-keychains -d user)
+          cleanup() {
+            security list-keychains -d user -s "${originals[@]}" || true
+            security delete-keychain "$keychain" || true
+            rm -rf "$credentials"
+          }
+          trap cleanup EXIT
+          printf '%s' "$SIGNING_CERT" | base64 -D > "$credentials/cert.p12"
+          printf '%s' "$NOTARY_API_KEY" | base64 -D > "$credentials/notary.p8"
+          password="$(openssl rand -hex 24)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$credentials/cert.p12" -k "$keychain" -P "$SIGNING_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain" "${originals[@]}"
+          unset SIGNING_CERT SIGNING_PASSWORD NOTARY_API_KEY
+          scripts/macos/build.sh
+          scripts/macos/verify.sh
+          scripts/macos/notarize.sh --key "$credentials/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: |
+            dist/macos-${{ matrix.arch }}/TVConverter-macOS-*.zip
+            dist/macos-${{ matrix.arch }}/TVConverter-macOS-${{ matrix.arch }}-media-source.tar.gz
+            dist/macos-${{ matrix.arch }}/SHA256SUMS-${{ matrix.arch }}.txt
+
+  draft-release:
+    needs: macos
+    runs-on: ubuntu-latest
+    environment: macos-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: macos-*
+          path: release-assets
+      - name: Create draft release for maintainer review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          gh release create "$RELEASE_TAG" --verify-tag --draft \
+            --title "Samsung TV Converter $RELEASE_TAG for macOS" \
+            --notes-file docs/MACOS_RELEASE_NOTES.md \
+            release-assets/macos-arm64/TVConverter-macOS-arm64.zip \
+            release-assets/macos-x86_64/TVConverter-macOS-x86_64.zip \
+            release-assets/macos-arm64/TVConverter-macOS-arm64-media-source.tar.gz \
+            release-assets/macos-x86_64/TVConverter-macOS-x86_64-media-source.tar.gz \
+            release-assets/macos-arm64/SHA256SUMS-arm64.txt \
+            release-assets/macos-x86_64/SHA256SUMS-x86_64.txt

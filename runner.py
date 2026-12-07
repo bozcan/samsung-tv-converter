@@ -6,13 +6,31 @@ from __future__ import annotations
 import ctypes
 import os
 import shutil
+import signal
+import sys
 import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QProcess, Signal
+from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, Signal
+
+import tools
 
 _PROCESS_SUSPEND_RESUME = 0x0800
+# Qt tracks the supervisor so stopping FFmpeg cannot interfere with Qt's child-exit notification.
+_MAC_SUPERVISOR = """
+cancel() {
+    if [ -n "$!" ]; then
+        kill -KILL "$!" 2>/dev/null
+        wait "$!" 2>/dev/null
+    fi
+    exit 1
+}
+trap cancel TERM
+"$@" &
+printf 'tvconverter_pid=%s\n' "$!"
+wait "$!"
+"""
 
 
 def fmt_left(seconds: float) -> str:
@@ -27,8 +45,16 @@ def fmt_left(seconds: float) -> str:
 
 
 def _suspend(pid: int, suspend: bool) -> bool:
-    """Freeze / unfreeze a whole process on Windows (ffmpeg has no pause of its own)."""
-    if os.name != "nt" or not pid:
+    """Pause or resume FFmpeg at the operating-system level."""
+    if not pid:
+        return False
+    if sys.platform == "darwin":
+        try:
+            os.kill(pid, signal.SIGSTOP if suspend else signal.SIGCONT)
+        except OSError:
+            return False
+        return True
+    if os.name != "nt":
         return False
     k32, ntdll = ctypes.windll.kernel32, ctypes.windll.ntdll
     h = k32.OpenProcess(_PROCESS_SUSPEND_RESUME, False, pid)
@@ -54,27 +80,53 @@ class Job(QObject):
         self.proc.setProcessChannelMode(QProcess.SeparateChannels)
         self.proc.readyReadStandardOutput.connect(self._on_stdout)
         self.proc.readyReadStandardError.connect(self._on_stderr)
+        self.proc.started.connect(self._on_started)
         self.proc.finished.connect(self._on_finished)
         self.proc.errorOccurred.connect(self._on_error)
         self._err_tail: list[str] = []
         self._cancelled = False
         self._buf = ""
         self._speed = 0.0
+        self._child_pid = 0
 
     def start(self):
         Path(self.out_path).parent.mkdir(parents=True, exist_ok=True)
-        self.proc.start(self.cmd[0], self.cmd[1:])
+        manifest = tools.vulkan_driver(self.cmd[0])
+        if manifest:
+            environment = QProcessEnvironment.systemEnvironment()
+            environment.remove("VK_ADD_DRIVER_FILES")
+            environment.remove("VK_ICD_FILENAMES")
+            environment.insert("VK_DRIVER_FILES", str(manifest))
+            self.proc.setProcessEnvironment(environment)
+        if sys.platform == "darwin":
+            self.proc.start("/bin/sh", ["-c", _MAC_SUPERVISOR, "tvconverter", *self.cmd])
+        else:
+            self.proc.start(self.cmd[0], self.cmd[1:])
 
     def pause(self) -> bool:
-        return _suspend(self.proc.processId(), True)
+        return self._set_paused(True)
 
     def resume(self) -> bool:
-        return _suspend(self.proc.processId(), False)
+        return self._set_paused(False)
+
+    def _set_paused(self, paused: bool) -> bool:
+        if self.proc.state() != QProcess.Running:
+            return False
+        pid = self._child_pid if sys.platform == "darwin" else self.proc.processId()
+        return _suspend(pid, paused)
+
+    def _on_started(self):
+        if self._cancelled:
+            self.cancel()
 
     def cancel(self):
         self._cancelled = True
-        if self.proc.state() != QProcess.NotRunning:
-            self.resume()          # a suspended process can't be killed cleanly
+        if self.proc.state() == QProcess.NotRunning:
+            return
+        if sys.platform == "darwin":
+            self.proc.terminate()  # The supervisor kills and reaps FFmpeg, even while paused.
+        else:
+            self.resume()
             self.proc.kill()
 
     def _on_stdout(self):
@@ -82,7 +134,9 @@ class Job(QObject):
         *lines, self._buf = self._buf.split("\n")
         for line in lines:
             key, _, val = line.strip().partition("=")
-            if key == "speed" and val.endswith("x"):
+            if key == "tvconverter_pid" and val.isdigit() and not self._child_pid:
+                self._child_pid = int(val)
+            elif key == "speed" and val.endswith("x"):
                 try:
                     self._speed = float(val[:-1])
                 except ValueError:
@@ -111,7 +165,7 @@ class Job(QObject):
 
     def _on_error(self, err):
         if err == QProcess.FailedToStart:
-            self.finished.emit(False, "ffmpeg could not start")
+            self.finished.emit(False, "Cancelled" if self._cancelled else "ffmpeg could not start")
 
     def _on_finished(self, code, _status):
         if self._cancelled:
