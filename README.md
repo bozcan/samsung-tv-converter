@@ -71,6 +71,10 @@ python app.py
 ```
 Use FFmpeg **7.1.x**. FFmpeg 8+ needs a newer NVENC API, which older NVIDIA drivers and cards (such as GTX 10-series) may not support.
 
+## macOS
+
+The Apple Silicon build targets macOS 27 or later. See the [macOS build and release guide](docs/MACOS_RELEASE.md) for local builds and maintainer publication.
+
 ## Build a standalone .exe
 ```powershell
 .\build.ps1

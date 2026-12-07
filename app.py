@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QObject, QRunnable, QSettings, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtCore import QObject, QProcess, QRunnable, QSettings, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QAction, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
@@ -31,7 +31,8 @@ VIDEO_EXT = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts", ".mts", ".w
 
 COL_FILE, COL_SRC, COL_ACTION, COL_SIZE, COL_STATUS = range(5)
 TEST_SECONDS = 30
-WHEN_DONE = ["Do nothing", "Notify me", "Shut down PC"]
+SHUTDOWN_ACTION = "Shut down Mac" if sys.platform == "darwin" else "Shut down PC"
+WHEN_DONE = ["Do nothing", "Notify me", SHUTDOWN_ACTION]
 
 
 def human(n: int) -> str:
@@ -54,6 +55,7 @@ class Item:
     plan: Optional[rules.Plan] = None
     state: str = "probing"     # probing / ready / skip / running / done / copied / failed / error
     cpu_decode: bool = False   # set after a GPU-decode attempt failed
+    cpu_encode: bool = False   # set after a VideoToolbox attempt failed
     prev_state: str = ""       # restored after a test clip
     broken_subs: set = None    # input indices of subtitle tracks ffmpeg failed on
 
@@ -140,7 +142,7 @@ class ShutdownDialog(QDialog):
             self.left -= 1
         if self.left <= 0:
             self.timer.stop(); self.accept(); return
-        self.label.setText(f"All conversions are finished.\nThe PC will shut down in {self.left} seconds.")
+        self.label.setText(f"All conversions are finished.\nThis computer will shut down in {self.left} seconds.")
 
 
 class MainWindow(QMainWindow):
@@ -155,6 +157,8 @@ class MainWindow(QMainWindow):
         self.job: Optional[Job | CopyJob] = None
         self.queue: list[tuple[Item, str]] = []     # (item, mode) mode: convert / copy / test / test_encode
         self.run_mode = "convert"
+        self.queue_failed = False
+        self._close_after_cancel = False
         self.tray: Optional[QSystemTrayIcon] = None
 
         # ---- settings row 1: size + formats
@@ -539,12 +543,17 @@ class MainWindow(QMainWindow):
                                     "No files need converting. Files marked \"Nothing to do\" already play on the TV.")
             return
         self.run_mode = "convert"
+        self.queue_failed = False
+        for it, _ in self.queue:
+            it.cpu_encode = False
         self._set_busy(True)
         self._next()
 
     def _start_tests(self, rows, force_encode: bool):
         mode = "test_encode" if force_encode else "test"
         self.queue = [(self.items[r], mode) for r in rows]
+        for it, _ in self.queue:
+            it.cpu_encode = False
         self.run_mode = "test"
         self._set_busy(True)
         self._next()
@@ -604,15 +613,17 @@ class MainWindow(QMainWindow):
                 out = out.replace(".tv.", ".tv2.")
         bar = self._bar(row)
         bar.setFormat("Starting…")
-        QApplication.processEvents()
         try:
-            cmd = build_cmd.build(it.path, plan, out, hw_decode=not it.cpu_decode, start=start, length=length)
+            cmd = build_cmd.build(it.path, plan, out, encoder="libx265" if it.cpu_encode else None,
+                                  hw_decode=not it.cpu_decode, start=start, length=length)
         except FileNotFoundError as e:
+            self.queue_failed = True
             QMessageBox.critical(self, "FFmpeg missing", str(e))
             self.queue.clear(); self._next(); return
         it.state = "running"
         enc = cmd[cmd.index("-c:v:0") + 1] if "-c:v:0" in cmd else "copy"
-        enc = {"hevc_nvenc": "GPU", "hevc_qsv": "GPU", "hevc_amf": "GPU", "libx265": "CPU"}.get(enc, enc)
+        enc = {"hevc_nvenc": "GPU", "hevc_qsv": "GPU", "hevc_amf": "GPU",
+               "hevc_videotoolbox": "VideoToolbox", "libx265": "CPU"}.get(enc, enc)
         if "-hwaccel" in cmd:
             enc = "full GPU"
         prefix = "Test " if mode.startswith("test") else ""
@@ -675,6 +686,16 @@ class MainWindow(QMainWindow):
             self.job.deleteLater()
             self._next()
             return
+        if (not ok and msg != "Cancelled" and "hevc_videotoolbox" in self.job.cmd
+                and not it.cpu_encode and row >= 0):
+            it.cpu_encode = True
+            self._bar(row).setFormat("Retrying (CPU encode)…")
+            self.queue.insert(0, (it, mode))
+            self.job.deleteLater()
+            self._next()
+            return
+        if not ok and self.run_mode == "convert":
+            self.queue_failed = True
         if row >= 0:
             bar = self._bar(row)
             size = os.path.getsize(out) if ok and os.path.exists(out) else 0
@@ -703,6 +724,9 @@ class MainWindow(QMainWindow):
     def _all_done(self):
         self.job = None
         self._set_busy(False)
+        if self._close_after_cancel:
+            QTimer.singleShot(0, self.close)
+            return
         if self.run_mode == "test":
             self.summary.setText("Test clip(s) ready: hover the status to see where")
             return
@@ -719,12 +743,36 @@ class MainWindow(QMainWindow):
         action = self.when_done.currentText()
         if action == "Notify me":
             self._notify("Samsung TV Converter", text)
-        elif action == "Shut down PC":
+        elif action == SHUTDOWN_ACTION:
+            self.when_done.setCurrentIndex(0)
+            if self.queue_failed:
+                return
             self._save_settings()
             if ShutdownDialog(self).exec() == QDialog.Accepted:
-                subprocess.Popen(["shutdown", "/s", "/t", "0"], creationflags=tools.CREATE_NO_WINDOW)
-            else:
-                self.when_done.setCurrentIndex(0)
+                self._shutdown()
+
+    def _shutdown(self):
+        if sys.platform != "darwin":
+            subprocess.Popen(["shutdown", "/s", "/t", "0"], creationflags=tools.CREATE_NO_WINDOW)
+            return
+
+        process = QProcess(self)
+
+        def report_error(message):
+            QMessageBox.warning(self, "Could not shut down", message)
+            process.deleteLater()
+
+        def finished(code, _status):
+            if code == 0:
+                process.deleteLater()
+                return
+            detail = bytes(process.readAllStandardError()).decode("utf-8", "replace").strip()
+            report_error(detail or "macOS rejected the shutdown request.")
+
+        process.finished.connect(finished)
+        process.errorOccurred.connect(
+            lambda error: report_error(process.errorString()) if error == QProcess.FailedToStart else None)
+        process.start("/usr/bin/osascript", ["-e", 'tell application "System Events" to shut down'])
 
     def _notify(self, title: str, text: str):
         QApplication.alert(self)
@@ -737,14 +785,20 @@ class MainWindow(QMainWindow):
 
     def _cancel(self):
         self.queue.clear()
+        self.run_mode = "cancelled"
+        if self.when_done.currentText() == SHUTDOWN_ACTION:
+            self.when_done.setCurrentIndex(0)
         if self.job:
             self.job.cancel()
 
     def closeEvent(self, e):
         if self.job:
-            if QMessageBox.question(self, "Quit", "A conversion is running. Stop it and quit?") != QMessageBox.Yes:
-                e.ignore(); return
-            self._cancel()
+            e.ignore()
+            if not self._close_after_cancel and QMessageBox.question(
+                    self, "Quit", "A conversion is running. Stop it and quit?") == QMessageBox.Yes:
+                self._close_after_cancel = True
+                self._cancel()
+            return
         self._save_settings()
         e.accept()
 

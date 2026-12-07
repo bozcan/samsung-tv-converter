@@ -1,0 +1,12 @@
+altgraph==0.17.5
+macholib==1.16.4
+packaging==26.4
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.10
+pyside6==6.12.1
+pyside6-addons==6.12.1
+pyside6-essentials==6.12.1
+pyside6-pdf==6.12.1.140
+pyside6-webengine==6.12.1.140
+setuptools==84.2.1
+shiboken6==6.12.1

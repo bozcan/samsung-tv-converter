@@ -18,7 +18,11 @@ def _app_dir() -> Path:
 
 def find_tool(name: str) -> str:
     exe = name + (".exe" if os.name == "nt" else "")
-    for candidate in (_app_dir() / "bin" / exe, Path(sys.executable).parent / "bin" / exe):
+    executable_dir = Path(sys.executable).parent
+    candidates = [_app_dir() / "bin" / exe, executable_dir / "bin" / exe]
+    if sys.platform == "darwin" and getattr(sys, "frozen", False):
+        candidates.insert(0, executable_dir.parent / "Helpers" / exe)
+    for candidate in candidates:
         if candidate.is_file():
             return str(candidate)
     found = shutil.which(name)
@@ -35,6 +39,16 @@ def ffmpeg() -> str:
 
 def ffprobe() -> str:
     return find_tool("ffprobe")
+
+
+def vulkan_driver(ffmpeg_path: str) -> Path | None:
+    """Find the private MoltenVK manifest alongside a packaged FFmpeg."""
+    if sys.platform == "darwin":
+        tool = Path(ffmpeg_path).resolve()
+        manifest = tool.parent.parent / "Resources" / "TVConverter-MoltenVK.json"
+        if tool.parent.name == "Helpers" and manifest.is_file():
+            return manifest
+    return None
 
 
 # Hide console windows for child processes on Windows
