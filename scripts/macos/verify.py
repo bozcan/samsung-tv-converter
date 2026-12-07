@@ -2,6 +2,7 @@
 """Exercise release media binaries and production conversion commands on a Mac with GPU access."""
 import argparse
 import json
+import platform
 import subprocess
 import tempfile
 from pathlib import Path
@@ -77,14 +78,19 @@ def verify(app, fixtures, output):
 
     with patch("tools.ffmpeg", return_value=ffmpeg), patch("tools.ffprobe", return_value=ffprobe):
         build_cmd.detect_encoder.cache_clear()
-        assert build_cmd.detect_encoder() == "hevc_videotoolbox", "Hardware HEVC encoding is unavailable"
+        detected = build_cmd.detect_encoder()
+        if platform.machine() == "arm64":
+            assert detected == "hevc_videotoolbox", "Hardware HEVC encoding is unavailable"
         settings = rules.Settings(resolution="720p", container="mp4")
-        for encoder in ("hevc_videotoolbox", "libx265"):
+        encoders = ["libx265"]
+        if detected == "hevc_videotoolbox":
+            encoders.insert(0, detected)
+        for encoder in encoders:
             result = convert(source, output / f"{encoder}.mp4", settings, encoder)
             assert result.video.codec == "hevc" and result.video.bit_depth == 10
             assert (result.video.width, result.video.height) == (1280, 720)
             assert [audio.codec for audio in result.audio] == ["eac3", "eac3"]
-        print("VideoToolbox and libx265: 10-bit HEVC, downscale, DTS and TrueHD to E-AC-3")
+        print(f"{', '.join(encoders)}: 10-bit HEVC, downscale, DTS and TrueHD to E-AC-3")
 
         dovi5 = fixtures / "dovi-p5.mp4"
         assert probe.probe(str(dovi5)).video.dv_profile == 5

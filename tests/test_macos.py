@@ -68,7 +68,8 @@ class MacProcessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             partial = Path(directory) / "partial.mkv"
             partial.touch()
-            job = Job([sys.executable, "-c", "import time; time.sleep(30)"], 30, str(partial))
+            job = Job([sys.executable, "-c", "import time; print('ready=1', flush=True); time.sleep(30)"],
+                      30, str(partial))
             result = []
             job.finished.connect(lambda *args: result.append(args))
             job.start()
@@ -78,6 +79,8 @@ class MacProcessTests(unittest.TestCase):
                     self.assertTrue(job.proc.waitForReadyRead(5000))
                 pid = job._child_pid
                 self.assertGreater(pid, 0)
+                # Let the child complete interpreter startup before sending a stop signal.
+                time.sleep(0.2)
                 self.assertTrue(job.pause())
                 self.wait_for_process_state(pid, stopped=True)
                 self.assertTrue(job.resume())

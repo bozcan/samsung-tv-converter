@@ -9,4 +9,4 @@ fetch_checked https://fate-suite.ffmpeg.org/mov/dovi-p5.mp4 \
 fetch_checked https://fate-suite.ffmpeg.org/hevc/dv84.mov \
     "$fixtures/dv84.mov" aaa9289a9755eaebd9962204f24a6acf8a19ff104657a3a79b6b1fa672993721
 QT_QPA_PLATFORM=offscreen PYTHONPATH="$PWD" "${TVCONVERTER_PYTHON:-python3}" scripts/macos/verify.py \
-    "${1:-dist/macos/TVConverter.app}" "$fixtures"
+    "${1:-dist/macos-$(uname -m)/TVConverter.app}" "$fixtures"

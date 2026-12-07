@@ -1,9 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-app="$PWD/dist/macos/TVConverter.app"
+app="$PWD/dist/macos-$(uname -m)/TVConverter.app"
 output="${app%/*}"
-zip="$output/TVConverter-macOS-arm64.zip"
+zip="$output/TVConverter-macOS-$(uname -m).zip"
 
 if [[ $# -eq 0 ]]; then
     echo "Pass notarytool credentials, e.g. --keychain-profile TVConverter." >&2
@@ -35,5 +35,5 @@ mv "$submission/stapled.zip" "$zip"
 unzip -tq "$zip"
 (
     cd "$output"
-    shasum -a 256 TVConverter-macOS-arm64.zip TVConverter-macOS-media-source.tar.gz > SHA256SUMS.txt
+    shasum -a 256 TVConverter-macOS-$(uname -m).zip TVConverter-macOS-$(uname -m)-media-source.tar.gz > SHA256SUMS-$(uname -m).txt
 )
